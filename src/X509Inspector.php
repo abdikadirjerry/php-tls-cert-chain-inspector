@@ -13,23 +13,49 @@ final class X509Inspector
      */
     public static function generateSampleChain(): array
     {
-        $caKey = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);$caCsr = openssl_csr_new(
+        $caKey = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
+        if ($caKey === false) {
+            throw new \RuntimeException('Failed to generate CA private key.');
+        }
+
+        $caCsr = openssl_csr_new(
             ['CN' => 'Abdikadir Root PKI CA G1', 'O' => 'Abdikadir Security Lab', 'C' => 'SO'],
             $caKey,
             ['digest_alg' => 'sha256']
         );
-        $caCert = openssl_csr_sign($caCsr, null,$caKey, 3650, ['digest_alg' => 'sha256'], 1001);
+        if ($caCsr === false) {
+            throw new \RuntimeException('Failed to generate CA CSR.');
+        }
 
-        $leafKey = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);$leafCsr = openssl_csr_new(
+        $caCert = openssl_csr_sign($caCsr, null, $caKey, 3650, ['digest_alg' => 'sha256'], 1001);
+        if ($caCert === false) {
+            throw new \RuntimeException('Failed to self-sign Root CA certificate.');
+        }
+
+        $leafKey = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
+        if ($leafKey === false) {
+            throw new \RuntimeException('Failed to generate Leaf private key.');
+        }
+
+        $leafCsr = openssl_csr_new(
             ['CN' => 'api.abdikadir.dev', 'O' => 'Abdikadir Edge Services', 'C' => 'SO'],
             $leafKey,
             ['digest_alg' => 'sha256']
         );
-        $leafCert = openssl_csr_sign($leafCsr, $caCert,$leafKey, 365, ['digest_alg' => 'sha256'], 2048);
+        if ($leafCsr === false) {
+            throw new \RuntimeException('Failed to generate Leaf CSR.');
+        }
 
-        $rootPem = '';$leafPem = '';
-        openssl_x509_export($caCert,$rootPem);
-        openssl_x509_export($leafCert,$leafPem);
+        // Sign the leaf CSR using the CA certificate and the CA's private key ($caKey)
+        $leafCert = openssl_csr_sign($leafCsr, $caCert, $caKey, 365, ['digest_alg' => 'sha256'], 2048);
+        if ($leafCert === false) {
+            throw new \RuntimeException('Failed to sign Leaf certificate with CA key.');
+        }
+
+        $rootPem = '';
+        $leafPem = '';
+        openssl_x509_export($caCert, $rootPem);
+        openssl_x509_export($leafCert, $leafPem);
 
         return ['root_pem' => trim($rootPem), 'leaf_pem' => trim($leafPem)];
     }
@@ -60,7 +86,8 @@ final class X509Inspector
             return ['valid' => false, 'error' => 'Unable to extract X.509 fields.'];
         }
 
-        $pubKey = openssl_pkey_get_public($cert);$keyDetails = $pubKey !== false ? (openssl_pkey_get_details($pubKey) ?: []) : [];
+        $pubKey = openssl_pkey_get_public($cert);
+        $keyDetails = $pubKey !== false ? (openssl_pkey_get_details($pubKey) ?: []) : [];
         $keyBits = (int) ($keyDetails['bits'] ?? 0);
         $keyType = match ((int) ($keyDetails['type'] ?? -1)) {
             OPENSSL_KEYTYPE_RSA => 'RSA',
@@ -68,16 +95,17 @@ final class X509Inspector
             default => 'UNKNOWN',
         };
 
-        $now =$nowTimestamp ?? time();
+        $now = $nowTimestamp ?? time();
         $validFrom = (int) ($parsed['validFrom_time_t'] ?? 0);
         $validTo = (int) ($parsed['validTo_time_t'] ?? 0);
-        $daysRemaining = (int) floor(($validTo - $now) / 86400);$isTimeValid = $now >=$validFrom and $now <=$validTo;
+        $daysRemaining = (int) floor(($validTo - $now) / 86400);
+        $isTimeValid = $now >= $validFrom and $now <= $validTo;
 
         $sha256 = strtoupper((string) openssl_x509_fingerprint($cert, 'sha256'));
         $formattedFp = implode(':', str_split($sha256, 2));
 
         $sigAlg = (string) ($parsed['signatureTypeSN'] ?? 'unknown');
-        $warnings = self::auditSecurity($keyType, $keyBits,$sigAlg, $isTimeValid,$daysRemaining);
+        $warnings = self::auditSecurity($keyType, $keyBits, $sigAlg, $isTimeValid, $daysRemaining);
 
         return [
             'valid' => true,
@@ -85,7 +113,8 @@ final class X509Inspector
             'subject' => $parsed['subject'] ?? [],
             'issuer' => $parsed['issuer'] ?? [],
             'serial_hex' => (string) ($parsed['serialNumberHex'] ?? ''),
-            'version' => ((int) ($parsed['version'] ?? 2)) + 1, 'valid_from_utc' => gmdate('Y-m-d H:i:s \U\T\C',$validFrom),
+            'version' => ((int) ($parsed['version'] ?? 2)) + 1,
+            'valid_from_utc' => gmdate('Y-m-d H:i:s \U\T\C', $validFrom),
             'valid_to_utc' => gmdate('Y-m-d H:i:s \U\T\C', $validTo),
             'days_remaining' => $daysRemaining,
             'is_time_valid' => $isTimeValid,
@@ -101,12 +130,12 @@ final class X509Inspector
     /**
      * @return array{verified: bool, status: string, detail: string}
      */
-    public static function verifyChain(string $leafPem, string$issuerPem): array
+    public static function verifyChain(string $leafPem, string $issuerPem): array
     {
         $leaf = @openssl_x509_read(trim($leafPem));
         $issuer = @openssl_x509_read(trim($issuerPem));
 
-        if ($leaf === false or$issuer === false) {
+        if ($leaf === false or $issuer === false) {
             return [
                 'verified' => false,
                 'status' => 'PARSE ERROR',
@@ -123,7 +152,7 @@ final class X509Inspector
             ];
         }
 
-        $res = openssl_x509_verify($leaf,$issuerPub);
+        $res = openssl_x509_verify($leaf, $issuerPub);
         if ($res === 1) {
             return [
                 'verified' => true,
@@ -150,26 +179,30 @@ final class X509Inspector
         int $daysRemaining
     ): array {
         $warnings = [];
-        if (!$isTimeValid) {$warnings[] = [
+        if (!$isTimeValid) {
+            $warnings[] = [
                 'severity' => 'CRITICAL',
                 'rule' => 'CERT_OUTSIDE_VALIDITY_WINDOW',
                 'message' => 'Certificate is expired or not yet valid against current UTC clock.',
             ];
-        } elseif ($daysRemaining < 30) {$warnings[] = [
+        } elseif ($daysRemaining < 30) {
+            $warnings[] = [
                 'severity' => 'MEDIUM',
                 'rule' => 'EXPIRING_SOON',
                 'message' => "Certificate expires in {$daysRemaining} days — schedule automated ACME renewal.",
             ];
         }
 
-        if ($keyType === 'RSA' and $keyBits < 2048) {$warnings[] = [
+        if ($keyType === 'RSA' and $keyBits < 2048) {
+            $warnings[] = [
                 'severity' => 'HIGH',
                 'rule' => 'WEAK_RSA_KEY_SIZE',
                 'message' => "RSA key size ({$keyBits}-bit) is below NIST 2048-bit minimum.",
             ];
         }
 
-        if (str_contains(strtolower($sigAlg), 'sha1') or str_contains(strtolower($sigAlg), 'md5')) {$warnings[] = [
+        if (str_contains(strtolower($sigAlg), 'sha1') or str_contains(strtolower($sigAlg), 'md5')) {
+            $warnings[] = [
                 'severity' => 'CRITICAL',
                 'rule' => 'DEPRECATED_DIGEST_ALGORITHM',
                 'message' => "Signature algorithm '{$sigAlg}' is vulnerable to collision attacks.",
